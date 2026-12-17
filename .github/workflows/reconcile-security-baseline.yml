@@ -96,32 +96,78 @@ jobs:
             try { gh(`/repos/${org}/${pr.name}/automated-security-fixes`, 'PUT'); } catch {}
           }
 
-          // 3. Reconcile deletion & force-push rulesets on public repos
+          // 3. Reconcile default & prototype branch rulesets on public repos
           for (const r of publicRepos) {
             const rsList = ghPaginate(`/repos/${org}/${r.name}/rulesets`);
             const detailed = rsList.map((s) => gh(`/repos/${org}/${r.name}/rulesets/${s.id}`));
-            for (const spec of [
-              { name: 'Protect default branch', pattern: '~DEFAULT_BRANCH' },
-              { name: 'Protect prototype branches', pattern: 'refs/heads/prototype-*' },
-            ]) {
-              const covered = detailed.some((rs) => {
-                if (rs.enforcement !== 'active' || rs.target !== 'branch') return false;
-                const inc = rs.conditions?.ref_name?.include || [];
-                if (!inc.includes(spec.pattern)) return false;
-                const types = new Set((rs.rules || []).map((x) => x.type));
-                return types.has('deletion') && types.has('non_fast_forward');
-              });
-              if (!covered) {
-                gh(`/repos/${org}/${r.name}/rulesets`, 'POST', {
-                  name: spec.name,
-                  target: 'branch',
-                  enforcement: 'active',
-                  bypass_actors: [],
-                  conditions: { ref_name: { include: [spec.pattern], exclude: [] } },
-                  rules: [{ type: 'deletion' }, { type: 'non_fast_forward' }],
+            const cs = gh(`/repos/${org}/${r.name}/code-scanning/default-setup`);
+            const hasCodeqlLangs = cs && Array.isArray(cs.languages) && cs.languages.length > 0;
+
+            const defCovered = detailed.some((rs) => {
+              if (rs.enforcement !== 'active' || rs.target !== 'branch') return false;
+              const inc = rs.conditions?.ref_name?.include || [];
+              if (!inc.includes('~DEFAULT_BRANCH')) return false;
+              const types = new Set((rs.rules || []).map((x) => x.type));
+              return types.has('deletion') && types.has('non_fast_forward');
+            });
+            if (!defCovered) {
+              const rules = [
+                { type: 'deletion' },
+                { type: 'non_fast_forward' },
+                {
+                  type: 'pull_request',
+                  parameters: {
+                    allowed_merge_methods: ['merge', 'squash', 'rebase'],
+                    dismiss_stale_reviews_on_push: true,
+                    require_code_owner_review: false,
+                    require_last_push_approval: false,
+                    required_approving_review_count: 1,
+                    required_review_thread_resolution: false,
+                  },
+                },
+              ];
+              if (hasCodeqlLangs) {
+                rules.push({
+                  type: 'code_scanning',
+                  parameters: {
+                    code_scanning_tools: [
+                      {
+                        tool: 'CodeQL',
+                        alerts_threshold: 'none',
+                        security_alerts_threshold: 'high_or_higher',
+                      },
+                    ],
+                  },
                 });
-                console.log(`Created ruleset ${spec.name} on ${r.name}`);
               }
+              gh(`/repos/${org}/${r.name}/rulesets`, 'POST', {
+                name: 'Protect default branch',
+                target: 'branch',
+                enforcement: 'active',
+                bypass_actors: [{ actor_id: 5, actor_type: 'RepositoryRole', bypass_mode: 'pull_request' }],
+                conditions: { ref_name: { include: ['~DEFAULT_BRANCH'], exclude: [] } },
+                rules,
+              });
+              console.log(`Created Protect default branch on ${r.name}`);
+            }
+
+            const protoCovered = detailed.some((rs) => {
+              if (rs.enforcement !== 'active' || rs.target !== 'branch') return false;
+              const inc = rs.conditions?.ref_name?.include || [];
+              if (!inc.includes('refs/heads/prototype-*')) return false;
+              const types = new Set((rs.rules || []).map((x) => x.type));
+              return types.has('deletion') && types.has('non_fast_forward');
+            });
+            if (!protoCovered) {
+              gh(`/repos/${org}/${r.name}/rulesets`, 'POST', {
+                name: 'Protect prototype branches',
+                target: 'branch',
+                enforcement: 'active',
+                bypass_actors: [],
+                conditions: { ref_name: { include: ['refs/heads/prototype-*'], exclude: [] } },
+                rules: [{ type: 'deletion' }, { type: 'non_fast_forward' }],
+              });
+              console.log(`Created Protect prototype branches on ${r.name}`);
             }
           }
 
