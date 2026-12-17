@@ -1,0 +1,163 @@
+name: Reconcile Everhush Security Baseline
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: everhush-baseline-reconcile
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    env:
+      ORG: everhush
+      BASELINE_CONFIG_NAME: Everhush Security Baseline
+      BASELINE_TOKEN: ${{ secrets.EVERHUSH_BASELINE_TOKEN }}
+    steps:
+      - name: Check reconciliation token availability
+        id: auth
+        run: |
+          if [ -z "$BASELINE_TOKEN" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Everhush Baseline Reconciliation Skipped"
+              echo "Native org defaults apply **Everhush Security Baseline** and `SECURITY.md` inheritance automatically to new public repositories."
+              echo "To also reconcile per-repo rulesets, team bindings, and CodeRabbit app coverage automatically for new repos, configure repository secret `EVERHUSH_BASELINE_TOKEN` (least-privilege org admin + repo administration token)."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Reconcile security config, rulesets, teams, and check CodeRabbit coverage
+        if: steps.auth.outputs.configured == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.EVERHUSH_BASELINE_TOKEN }}
+        run: |
+          node - <<'NODE'
+          const { execFileSync } = require('child_process');
+
+          const org = process.env.ORG;
+          const configName = process.env.BASELINE_CONFIG_NAME;
+
+          function gh(endpoint, method = 'GET', body = null) {
+            const args = ['api'];
+            if (method !== 'GET') args.push('--method', method);
+            args.push(endpoint);
+            const opts = { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 };
+            if (body !== null) {
+              args.push('--input', '-');
+              opts.input = JSON.stringify(body);
+            }
+            const out = execFileSync('gh', args, opts);
+            return out.trim() ? JSON.parse(out) : null;
+          }
+
+          function ghPaginate(endpoint) {
+            const out = execFileSync('gh', ['api', '--paginate', endpoint], {
+              encoding: 'utf8',
+              maxBuffer: 10 * 1024 * 1024,
+            });
+            return out.trim() ? JSON.parse(out) : [];
+          }
+
+          const repos = ghPaginate(`/orgs/${org}/repos?type=all&per_page=100`);
+          const publicRepos = repos.filter((r) => !r.private && !r.archived);
+          const privateRepos = repos.filter((r) => r.private && !r.archived);
+
+          // 1. Reconcile Everhush Security Baseline attachment on public repos
+          const configs = gh(`/orgs/${org}/code-security/configurations`);
+          const baseline = configs.find((c) => c.name === configName);
+          if (baseline) {
+            const attached = ghPaginate(`/orgs/${org}/code-security/configurations/${baseline.id}/repositories`);
+            const attachedIds = new Set(
+              attached
+                .filter((x) => x.status === 'attached' || x.status === 'attaching' || x.status === 'enforced')
+                .map((x) => x.repository.id)
+            );
+            const missingIds = publicRepos.map((r) => r.id).filter((id) => !attachedIds.has(id));
+            if (missingIds.length > 0) {
+              gh(`/orgs/${org}/code-security/configurations/${baseline.id}/attach`, 'POST', {
+                scope: 'selected',
+                selected_repository_ids: missingIds,
+              });
+              console.log('Attached security baseline to repos:', missingIds);
+            }
+          }
+
+          // 2. Ensure Dependabot alerts & security updates on private repos (native, no external exposure)
+          for (const pr of privateRepos) {
+            try { gh(`/repos/${org}/${pr.name}/vulnerability-alerts`, 'PUT'); } catch {}
+            try { gh(`/repos/${org}/${pr.name}/automated-security-fixes`, 'PUT'); } catch {}
+          }
+
+          // 3. Reconcile deletion & force-push rulesets on public repos
+          for (const r of publicRepos) {
+            const rsList = ghPaginate(`/repos/${org}/${r.name}/rulesets`);
+            const detailed = rsList.map((s) => gh(`/repos/${org}/${r.name}/rulesets/${s.id}`));
+            for (const spec of [
+              { name: 'Protect default branch', pattern: '~DEFAULT_BRANCH' },
+              { name: 'Protect prototype branches', pattern: 'refs/heads/prototype-*' },
+            ]) {
+              const covered = detailed.some((rs) => {
+                if (rs.enforcement !== 'active' || rs.target !== 'branch') return false;
+                const inc = rs.conditions?.ref_name?.include || [];
+                if (!inc.includes(spec.pattern)) return false;
+                const types = new Set((rs.rules || []).map((x) => x.type));
+                return types.has('deletion') && types.has('non_fast_forward');
+              });
+              if (!covered) {
+                gh(`/repos/${org}/${r.name}/rulesets`, 'POST', {
+                  name: spec.name,
+                  target: 'branch',
+                  enforcement: 'active',
+                  bypass_actors: [],
+                  conditions: { ref_name: { include: [spec.pattern], exclude: [] } },
+                  rules: [{ type: 'deletion' }, { type: 'non_fast_forward' }],
+                });
+                console.log(`Created ruleset ${spec.name} on ${r.name}`);
+              }
+            }
+          }
+
+          // 4. Reconcile public-repo team access (administrators, core-developers, <repo>-contributors)
+          const teams = ghPaginate(`/orgs/${org}/teams?per_page=100`);
+          const teamMap = new Map(teams.map((t) => [t.name.toLowerCase(), t]));
+          const me = gh('/user').login;
+
+          function ensureTeamRepo(teamName, repoName, perm) {
+            let t = teamMap.get(teamName.toLowerCase());
+            if (!t) {
+              t = gh(`/orgs/${org}/teams`, 'POST', { name: teamName, privacy: 'closed' });
+              teamMap.set(teamName.toLowerCase(), t);
+              try { gh(`/orgs/${org}/teams/${t.slug}/memberships/${me}`, 'DELETE'); } catch {}
+            }
+            const tRepos = ghPaginate(`/orgs/${org}/teams/${t.slug}/repos?per_page=100`);
+            const existing = tRepos.find((x) => x.name === repoName);
+            const expectedRole = perm === 'push' ? 'write' : perm;
+            if (!existing || existing.role_name !== expectedRole) {
+              gh(`/orgs/${org}/teams/${t.slug}/repos/${org}/${repoName}`, 'PUT', { permission: perm });
+              console.log(`Granted ${t.slug} -> ${repoName} (${perm})`);
+            }
+          }
+
+          for (const r of publicRepos) {
+            ensureTeamRepo('administrators', r.name, 'admin');
+            ensureTeamRepo('core-developers', r.name, 'push');
+            ensureTeamRepo(`${r.name}-contributors`, r.name, 'push');
+          }
+
+          // 5. Report CodeRabbit installation coverage (read-only audit; never touches private repos)
+          const installs = gh(`/orgs/${org}/installations`);
+          const cr = (installs.installations || []).find((i) => i.app_slug === 'coderabbitai');
+          if (!cr) {
+            console.log('NOTICE: coderabbitai GitHub App is not installed on the organization yet.');
+          } else {
+            console.log(`CodeRabbit installation id=${cr.id}, repository_selection=${cr.repository_selection}`);
+          }
+          NODE
