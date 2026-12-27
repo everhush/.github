@@ -1,0 +1,195 @@
+name: Mark conflicting PRs as draft
+
+on:
+  push:
+    branches:
+      - '**'
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch name to inspect (defaults to workflow branch)
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      branch:
+        description: Branch name to inspect (defaults to caller branch)
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: draft-conflicting-prs-${{ github.event_name == 'workflow_call' && 'callee' || 'self' }}-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  draft-conflicts:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || startsWith(github.ref, 'refs/heads/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      GITHUB_REF: ${{ github.ref }}
+      INPUT_BRANCH: ${{ inputs.branch }}
+    steps:
+      - name: Mark conflicting open PRs as draft
+        shell: bash
+        run: |
+          node - <<'NODE'
+          const token = process.env.GH_TOKEN;
+          const [owner, repo] = (process.env.GITHUB_REPOSITORY || '').split('/');
+          const ref = process.env.GITHUB_REF || '';
+          const branch = (process.env.INPUT_BRANCH || '').trim() || (ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : '');
+          const fs = require('fs');
+
+          if (!token || !owner || !repo) {
+            throw new Error(`Missing required context: owner=${owner}, repo=${repo}`);
+          }
+          if (!branch) {
+            console.log(`Skipping non-branch ref "${ref}" without explicit branch input.`);
+            process.exit(0);
+          }
+
+          async function graphql(query, variables) {
+            const resp = await fetch('https://api.github.com/graphql', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                Accept: 'application/vnd.github+json',
+                'User-Agent': 'everhush-draft-conflicting-prs',
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ query, variables }),
+            });
+            if (!resp.ok) {
+              const text = await resp.text();
+              throw new Error(`GitHub GraphQL HTTP ${resp.status}: ${text}`);
+            }
+            const json = await resp.json();
+            if (json.errors && json.errors.length > 0) {
+              throw new Error(`GitHub GraphQL errors: ${JSON.stringify(json.errors)}`);
+            }
+            return json.data;
+          }
+
+          const LIST_PRS_QUERY = `
+            query($owner: String!, $repo: String!, $cursor: String) {
+              repository(owner: $owner, name: $repo) {
+                pullRequests(states: OPEN, first: 100, after: $cursor) {
+                  pageInfo {
+                    hasNextPage
+                    endCursor
+                  }
+                  nodes {
+                    id
+                    number
+                    title
+                    isDraft
+                    baseRefName
+                    headRefName
+                    mergeable
+                    mergeStateStatus
+                  }
+                }
+              }
+            }
+          `;
+
+          const CONVERT_TO_DRAFT_MUTATION = `
+            mutation($pullRequestId: ID!) {
+              convertPullRequestToDraft(input: { pullRequestId: $pullRequestId }) {
+                pullRequest {
+                  id
+                  number
+                  isDraft
+                }
+              }
+            }
+          `;
+
+          const ADD_COMMENT_MUTATION = `
+            mutation($subjectId: ID!, $body: String!) {
+              addComment(input: { subjectId: $subjectId, body: $body }) {
+                commentEdge {
+                  node {
+                    id
+                    url
+                  }
+                }
+              }
+            }
+          `;
+
+          async function getMatchingPRs() {
+            const all = [];
+            let cursor = null;
+            for (;;) {
+              const data = await graphql(LIST_PRS_QUERY, { owner, repo, cursor });
+              const prs = data?.repository?.pullRequests;
+              if (!prs) break;
+              all.push(...(prs.nodes || []));
+              if (!prs.pageInfo?.hasNextPage) break;
+              cursor = prs.pageInfo.endCursor;
+            }
+            return all.filter((pr) => !pr.isDraft && (pr.baseRefName === branch || pr.headRefName === branch));
+          }
+
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+          (async () => {
+            const retryDelaysMs = [5000, 5000, 10000, 10000, 15000, 15000];
+            let matching = await getMatchingPRs();
+
+            for (const delay of retryDelaysMs) {
+              const hasUnknown = matching.some((pr) => pr.mergeable === 'UNKNOWN');
+              if (!hasUnknown || matching.length === 0) break;
+              console.log(`Waiting ${delay / 1000}s for GitHub to compute mergeability on ${matching.filter((p) => p.mergeable === 'UNKNOWN').length} PR(s)...`);
+              await sleep(delay);
+              matching = await getMatchingPRs();
+            }
+
+            const converted = [];
+            const clean = [];
+            const unknown = [];
+
+            for (const pr of matching) {
+              console.log(`PR #${pr.number} (${pr.headRefName} -> ${pr.baseRefName}): mergeable=${pr.mergeable}, mergeStateStatus=${pr.mergeStateStatus}`);
+              if (pr.mergeable === 'CONFLICTING') {
+                const res = await graphql(CONVERT_TO_DRAFT_MUTATION, { pullRequestId: pr.id });
+                const updated = res?.convertPullRequestToDraft?.pullRequest;
+                if (!updated?.isDraft) {
+                  throw new Error(`Failed to verify draft state after converting PR #${pr.number}`);
+                }
+                const body = `Marked this pull request as **draft** because it currently has merge conflicts with \`${pr.baseRefName}\` (triggered by push to \`${branch}\`). Once the conflicts are resolved, please mark the PR **Ready for review**.`;
+                await graphql(ADD_COMMENT_MUTATION, { subjectId: pr.id, body });
+                converted.push(pr);
+                console.log(`Converted PR #${pr.number} to draft and added comment.`);
+              } else if (pr.mergeable === 'UNKNOWN') {
+                unknown.push(pr);
+              } else {
+                clean.push(pr);
+              }
+            }
+
+            const lines = [
+              `### Conflicting PR Draft Check (\`${owner}/${repo}\` branch \`${branch}\`)`,
+              `- Open non-draft PRs inspected: **${matching.length}**`,
+              `- Marked as draft (conflicting): **${converted.length}**${converted.length ? ' (' + converted.map((p) => '#' + p.number).join(', ') + ')' : ''}`,
+              `- Clean / mergeable (unchanged): **${clean.length}**${clean.length ? ' (' + clean.map((p) => '#' + p.number).join(', ') + ')' : ''}`,
+              `- Still \`UNKNOWN\`: **${unknown.length}**${unknown.length ? ' (' + unknown.map((p) => '#' + p.number).join(', ') + ')' : ''}`,
+            ];
+            console.log(lines.join('\n'));
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
+            }
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          NODE
